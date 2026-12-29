@@ -15,6 +15,17 @@ if (defined('PAYMENT_NOTIFICATION')) {
 	$pp_response['order_status'] = 'F';
 	$pp_response['reason_text'] = __('text_transaction_declined');
 	$order_id = !empty($_REQUEST['order_id']) ? (int)$_REQUEST['order_id'] : 0;
+	$return_result = 'failed';
+
+	//See "CUSTOMER RETURN" in func.php
+	if ($mode == 'return') {
+		fn_cardlink_finish_customer_return($order_id, isset($_REQUEST['result']) ? $_REQUEST['result'] : '');
+		exit;
+	}
+
+	if (!fn_check_payment_script('cardlink.php', $order_id)) {
+		exit;
+	}
 
 
 
@@ -107,24 +118,15 @@ if (defined('PAYMENT_NOTIFICATION')) {
 		}
 
 
-		if (!$failed && $_REQUEST['digest'] === $digest) {
-
-
-
+		if (!$failed
+			&& trim($form_secret) !== ''
+			&& isset($_REQUEST['digest'], $_REQUEST['orderid'])
+			&& $_REQUEST['digest'] === $digest
+			&& fn_cardlink_is_order_reference($_REQUEST['orderid'], $order_id)
+		) {
+			$return_result = 'done';
 
 			if ($_REQUEST['status'] == 'CAPTURED' || $_REQUEST['status'] == 'AUTHORIZED') {
-
-
-				if($order_info['user_id']!=0){
-					fn_login_user($order_info['user_id']);
-				}
-
-
-				Tygh::$app['session']['auth']['order_ids'] = [$order_id];
-
-
-				$auth['order_ids'] = [$order_id];
-
 				$pp_response['order_status'] = $_REQUEST['status'] == 'CAPTURED' ? 'P' : 'O';
 				$pp_response['reason_text'] = __('transaction_approved');
 				$pp_response['transaction_id'] = $_REQUEST['paymentRef'];
@@ -184,40 +186,16 @@ if (defined('PAYMENT_NOTIFICATION')) {
 				$pp_response['reason_text'] = __("cardlink.unknown_error");
 			}
 		} else {
-			$pp_response['order_status'] = 'F';
-			$pp_response['reason_text'] = __("cardlink.digest_wrong");
-
-		}
-
-		if($pp_response['order_status']!='P'){
-			//EG: do not logout the user
-			$order_info = fn_get_order_info($order_id);
-
-			if($order_info['user_id']!=0){
-				fn_login_user($order_info['user_id']);
-			}else{
-				fn_form_cart($order_id,$_SESSION['cart'],$_SESSION['auth']);
-			}
-		}
-
-
-	}else{
-		$order_info = fn_get_order_info($order_id);
-
-
-
-
-		if($order_info['user_id']!=0){
-			fn_login_user($order_info['user_id']);
-		}else{
-			fn_form_cart($order_id,$_SESSION['cart'],$_SESSION['auth']);
+			$return_result = 'invalid';
 		}
 	}
 
-	if (fn_check_payment_script('cardlink.php', $order_id)) {
+	//Only a result signed by the bank may change the order here
+	if ($return_result === 'done') {
 		fn_finish_payment($order_id, $pp_response);
-		fn_order_placement_routines('route', $order_id);
 	}
+
+	fn_cardlink_open_return_page('cardlink', $order_id, $return_result);
 
 } else {
 
@@ -340,6 +318,7 @@ if (defined('PAYMENT_NOTIFICATION')) {
 	$form_data = iconv('utf-8', 'utf-8//IGNORE', implode("", $post_data)) . $form_secret;
 	$post_data['digest'] = base64_encode(hash('sha256', $form_data, true));
 
+	fn_cardlink_remember_order($order_id);
 	fn_create_payment_form($payment_url, $post_data, 'Cardlink', false);
 
 }

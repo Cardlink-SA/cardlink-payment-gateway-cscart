@@ -4,7 +4,7 @@ use Tygh\Tygh;
 
 if($_SERVER['REQUEST_METHOD']=='POST'){
 	if($mode=='remove_cardlink_card'){
-		db_query("DELETE FROM ?:cardlink_cards WHERE card_id=?i",$_REQUEST['card_id']);
+		db_query("DELETE FROM ?:cardlink_cards WHERE card_id=?i AND user_id=?i",$_REQUEST['card_id'],$_SESSION['auth']['user_id']);
 		echo json_encode(['status'=>'ok']);
 		exit;
 	}

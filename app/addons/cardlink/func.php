@@ -1849,3 +1849,127 @@ function fn_cardlink_build_wallet_3ds_sale_xml($merchant_id, $shared_secret, $or
 
     return $xml;
 }
+
+/**
+ * Settings that the background confirmation of an order must be verified with, or false when it
+ * cannot be verified: the order was not paid with this addon, or no shared secret is configured.
+ * A blank secret must never be used, since anybody can calculate a digest with it.
+ */
+function fn_cardlink_get_confirmation_processor_data($order_info) {
+    if (empty($order_info['payment_id'])) {
+        return false;
+    }
+
+    $processor_data = fn_get_processor_data($order_info['payment_id']);
+    $processor_script = !empty($processor_data['processor_script']) ? $processor_data['processor_script'] : '';
+
+    if ($processor_script == 'cl_iris.php') {
+        // IRIS has no credentials of its own: it uses those of the Cardlink payment method
+        $processor_data = fn_get_processor_data(fn_cardlink_get_payment_id());
+    } elseif ($processor_script != 'cardlink.php') {
+        return false;
+    }
+
+    if (empty($processor_data['processor_params']['shared_secret']) || trim($processor_data['processor_params']['shared_secret']) === '') {
+        return false;
+    }
+
+    return $processor_data;
+}
+
+/*CUSTOMER RETURN (card / IRIS)*/
+
+/*
+ * The bank returns the customer with a cross-site POST, which does not carry the (SameSite=Lax)
+ * session cookie. The return is therefore handled in two steps, and never logs anybody in:
+ *   1. payment_notification.success / .fail - applies the result only if the bank's digest is valid,
+ *      without relying on the session, then opens step 2 from a page of this shop.
+ *   2. payment_notification.return - runs in the customer's own session and shows the result, only
+ *      if the payment of this order was started in that session.
+ */
+
+/**
+ * Remembers, before leaving for the bank, that this session is paying for the order.
+ */
+function fn_cardlink_remember_order($order_id) {
+    $session = \Tygh\Tygh::$app['session'];
+    $order_ids = !empty($session['cardlink_order_ids']) ? $session['cardlink_order_ids'] : [];
+    $order_ids[] = (int) $order_id;
+
+    $session['cardlink_order_ids'] = array_values(array_unique($order_ids));
+}
+
+/**
+ * Whether the order reference signed by the bank ("[ORDER_ID]at[DATE]") belongs to this order.
+ * The order_id in the return URL is not part of the digest, so it cannot be trusted by itself.
+ */
+function fn_cardlink_is_order_reference($reference, $order_id) {
+    return is_string($reference) && strpos($reference, (int) $order_id . 'at') === 0;
+}
+
+/**
+ * Step 1 -> step 2. A redirect is not enough: inside the payment iframe the browser would still
+ * treat it as cross-site and withhold the session cookie, so a page of this shop opens the URL.
+ */
+function fn_cardlink_open_return_page($payment, $order_id, $result) {
+    $url = str_replace('&amp;', '&', fn_url(
+        'payment_notification.return?payment=' . $payment . '&order_id=' . (int) $order_id . '&result=' . $result,
+        AREA,
+        'current'
+    ));
+
+    // The request came without the session cookie, so CS-Cart started an empty session. Its cookie
+    // would replace the customer's own one.
+    if (!isset($_COOKIE[\Tygh\Tygh::$app['session']->getName()])) {
+        header_remove('Set-Cookie');
+    }
+
+    header('Content-Type: text/html; charset=utf-8');
+    header('Cache-Control: no-store');
+
+    $js_url = json_encode($url, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT);
+    $html_url = htmlspecialchars($url, ENT_QUOTES, 'UTF-8');
+
+    echo '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="robots" content="noindex">'
+        . '<noscript><meta http-equiv="refresh" content="0;url=' . $html_url . '"></noscript></head><body><script>'
+        . '(function () { var target = window;'
+        . ' try { if (window.top.location.host === window.location.host) { target = window.top; } } catch (e) {}'
+        . ' target.location.replace(' . $js_url . '); })();'
+        . '</script><noscript><a href="' . $html_url . '">' . htmlspecialchars(__('continue'), ENT_QUOTES, 'UTF-8') . '</a></noscript></body></html>';
+    exit;
+}
+
+/**
+ * Step 2, in the customer's own session.
+ */
+function fn_cardlink_finish_customer_return($order_id, $result) {
+    $session = \Tygh\Tygh::$app['session'];
+    $order_ids = !empty($session['cardlink_order_ids']) ? $session['cardlink_order_ids'] : [];
+
+    if (!$order_id || !in_array($order_id, $order_ids, true)) {
+        // Not the session that started the payment: the order page asks for a login if needed.
+        fn_redirect('orders.details?order_id=' . $order_id);
+        exit;
+    }
+
+    $session['cardlink_order_ids'] = array_values(array_diff($order_ids, [$order_id]));
+
+    // The order prepared for the wallet buttons must not be reused by the next checkout
+    unset($session['current_order_id']);
+
+    // No effect if the bank's signed result has already been applied to the order
+    if ($result !== 'done') {
+        fn_finish_payment($order_id, [
+            'order_status' => 'F',
+            'reason_text' => $result === 'invalid' ? __('cardlink.digest_wrong') : __('text_transaction_declined'),
+        ]);
+    }
+
+    $auth = $session['auth'];
+    if (empty($auth['user_id']) && (empty($auth['order_ids']) || !in_array($order_id, $auth['order_ids']))) {
+        $auth['order_ids'][] = $order_id;
+        $session['auth'] = $auth;
+    }
+
+    fn_order_placement_routines('route', $order_id);
+}

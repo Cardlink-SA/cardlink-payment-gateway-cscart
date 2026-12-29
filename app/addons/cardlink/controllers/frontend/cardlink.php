@@ -201,15 +201,8 @@ if ($mode == 'finalize_gpay') {
         fn_change_order_status($order_id, 'P');
         fn_update_order_payment_info($order_id, ['transaction_id' => $tx_id_final]);
 
-        if($order_info['user_id']!=0){
-            fn_login_user($order_info['user_id']);
-        }
-
-        Tygh::$app['session']['auth']['order_ids'] = [$order_id];
-
-
         db_query("DELETE FROM ?:cardlink_wallet_data WHERE order_id=?i",$order_id);
-        return array(CONTROLLER_STATUS_REDIRECT, fn_url('checkout.complete?order_id=' . $order_id));
+        fn_cardlink_open_return_page('cardlink', $order_id, 'done');
     }
 
 
@@ -232,6 +225,13 @@ if ($mode == 'finalize_gpay') {
 
 if ($mode == 'sign_data') {
     $request = json_decode(file_get_contents('php://input'), true);
+
+    // Only the order that is being paid in this session
+    $order_id = (int) str_replace("Order ", "", (string) ($request['description'] ?? ''));
+    if (!$order_id || empty($_SESSION['current_order_id']) || $order_id !== (int) $_SESSION['current_order_id']) {
+        http_response_code(403);
+        exit;
+    }
 
     $payment_id = isset($request['payment_id']) ? $request['payment_id'] : fn_cardlink_get_payment_id();
     $processor_data = fn_get_processor_data($payment_id);
@@ -291,7 +291,6 @@ if ($mode == 'sign_data') {
 
     //save xid for future ref
     $xid_b64 = $data['xidb64'];
-    $order_id = (int) str_replace("Order ","",$data['description']);
 
     $e = [
         'xid'          =>   $xid_b64,
@@ -378,6 +377,7 @@ if ($mode == 'wallet_sale') {
         exit;
 
     } elseif ($status == 'PROCESSING') {
+        fn_cardlink_remember_order($order_id);
         $res = [
             'status' => 'processing',
             'orderId' => $order_id,
@@ -401,12 +401,6 @@ if ($mode == 'wallet_sale') {
 } elseif ($mode == 'confirmation') {
     $payment_data = $_REQUEST;
 
-    error_log("--- Cardlink Background Confirmation Start ---", 3, __DIR__ . '/cardlink.log');
-    error_log("IP: " . $_SERVER['REMOTE_ADDR'], 3, __DIR__ . '/cardlink.log');
-    error_log("POST Data: " . print_r($payment_data, true), 3, __DIR__ . '/cardlink.log');
-    error_log("--- Cardlink Background Confirmation End ---", 3, __DIR__ . '/cardlink.log');
-
-
     //find order id. We usually get something like [ORDER_ID]at[DATESTRING]
     $order_id = explode("at", $_REQUEST['orderid']);
     $order_id = (int)$order_id[0];
@@ -414,7 +408,11 @@ if ($mode == 'wallet_sale') {
 
     if (!empty($order_id)) {
         $order_info = fn_get_order_info($order_id);
-        $processor_data = fn_get_processor_data($order_info['payment_id']);
+        $processor_data = fn_cardlink_get_confirmation_processor_data($order_info);
+        if (!$processor_data) {
+            echo "DIGEST_INVALID";
+            exit;
+        }
 
         $xlsbonusdigest = '';
         $post_data = $post_data_bonus = array();
@@ -486,11 +484,17 @@ if ($mode == 'wallet_sale') {
         }
 
 
-        if (!$failed && $payment_data['digest'] === $digest) {
+        if (!$failed && isset($payment_data['digest']) && $payment_data['digest'] === $digest) {
+            // Only verified messages are logged, without card tokens or customer details
+            $log_data = array_intersect_key($payment_data, array_flip(['orderid', 'status', 'orderAmount', 'currency', 'paymentTotal', 'payMethod', 'txId', 'paymentRef', 'message']));
+            error_log('[' . date('c') . '] confirmation ' . json_encode($log_data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE) . PHP_EOL, 3, __DIR__ . '/cardlink.log');
+
             if ($payment_data['status'] == 'CAPTURED' || $payment_data['status'] == 'AUTHORIZED') {
 
 
-                $pp_response['order_status'] = $payment_data['status'] == 'CAPTURED' ? 'P' : 'O';
+                // IRIS orders are always paid at once, as in payments/cl_iris.php
+                $is_iris = fn_check_payment_script('cl_iris.php', $order_id);
+                $pp_response['order_status'] = ($payment_data['status'] == 'CAPTURED' || $is_iris) ? 'P' : 'O';
                 $pp_response['reason_text'] = __('transaction_approved');
                 $pp_response['transaction_id'] = $payment_data['paymentRef'];
                 $pp_response['orderid'] = $payment_data['orderid'];
